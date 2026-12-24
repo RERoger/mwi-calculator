@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         [银河奶牛]生产制作计算器
-// @version      0.1.8
+// @version      0.1.9
 // @namespace    http://tampermonkey.net/
 // @description  银河奶牛计算器，自动计算需求缺口，一键跳转到制作、购买。Calculator for MilkyWayIdle，Automatically calculate supply-demand gaps and navigate to production or purchasing with a single click.
 // @author       RERoger
@@ -228,7 +228,7 @@
                 this.categoryHrid = '/item_categories/coffee';
             }
             else {
-                this.categoryHrid = MWI_Calculator.initClientData?.itemDetailMap?.[this.itemHrid].categoryHrid;
+                this.categoryHrid = MWI_Calculator.initClientData?.itemDetailMap?.[this.itemHrid]?.categoryHrid;
             }
             this.displayName = MWI_Calculator_I18n.getItemName(this.itemHrid);
             this.iconHref = MWI_Calculator_Utils.getIconHrefByItemHrid(this.itemHrid);
@@ -2698,14 +2698,16 @@
         static TryGotoActionDetailByRequiredItem(requiredItem) {
             clearTimeout(this.upgradeSelectionTimer);
             const selectionToken = this.upgradeSelectionToken = (this.upgradeSelectionToken || 0) + 1;
-            const actionHrid = MWI_Calculator_ActionDetailPlus.getActionHrid(requiredItem.displayName)
-                ?? MWI_Calculator_ActionDetailPlus.processableActionMap.get(requiredItem.itemHrid);
+            const actionHrid = MWI_Calculator_ActionDetailPlus.productionActionMap?.get(requiredItem.itemHrid)
+                ?? MWI_Calculator_ActionDetailPlus.processableActionMap.get(requiredItem.itemHrid)
+                ?? MWI_Calculator_ActionDetailPlus.getActionHrid(requiredItem.displayName);
             if (!actionHrid) {
                 // 无制作渠道时沿用购买跳转，不切换全局制作/购买模式。
                 return this.TryGotoMarketplaceByRequiredItem(requiredItem);
             }
             const { upgradeItemHrid, inputItems, outputItems } = MWI_Calculator_ActionDetailPlus.calculateActionDetail(actionHrid);
-            const outputCount = outputItems.find(oi => oi.itemHrid === requiredItem.itemHrid)?.count;
+            const output = outputItems.find(oi => oi.itemHrid === requiredItem.itemHrid);
+            const outputCount = output?.count;
             if (!outputCount) {
                 // 动作缺失、不支持或未产出该物品时同样进入购买界面。
                 return this.TryGotoMarketplaceByRequiredItem(requiredItem);
@@ -2734,19 +2736,19 @@
                             .inputs.find(ii => ii.itemHrid === requiredItem.itemHrid)?.count || 2;
                         if (requiredItem.shortageCount < (processedItemShortageCount / processedItemOutputCount * outputCount)) {
                             // 加工茶效果产物不能完全覆盖需求，按比例计算
-                            const actionCount = MWI_Calculator_Calculator.getRequiredTrials999(outputCount, requiredItem.shortageCount / (outputCount + processedItemOutputCount * processedItemInputCount) * outputCount);
+                            const actionCount = MWI_Calculator_Calculator.getRequiredTrials999(outputCount, requiredItem.shortageCount / (outputCount + processedItemOutputCount * processedItemInputCount) * outputCount, output.stdDev);
                             MWI_Calculator.gameObject.handleGoToAction(actionHrid, actionCount);
                         }
                         else {
                             // 加工茶效果产物可以完全覆盖需求，从原材料中扣除总数对应原料
-                            const actionCount = MWI_Calculator_Calculator.getRequiredTrials999(outputCount, requiredItem.shortageCount - processedItemShortageCount * processedItemInputCount);
+                            const actionCount = MWI_Calculator_Calculator.getRequiredTrials999(outputCount, requiredItem.shortageCount - processedItemShortageCount * processedItemInputCount, output.stdDev);
                             MWI_Calculator.gameObject.handleGoToAction(actionHrid, actionCount);
                         }
                         return;
                     }
                 }
                 // 使用单侧99.9%正态近似计算所需次数
-                const actionCount = MWI_Calculator_Calculator.getRequiredTrials999(outputCount, requiredItem.shortageCount);
+                const actionCount = MWI_Calculator_Calculator.getRequiredTrials999(outputCount, requiredItem.shortageCount, output.stdDev);
                 MWI_Calculator.gameObject.handleGoToAction(actionHrid, actionCount);
             }
         }
@@ -3029,6 +3031,7 @@
         '/item_categories/house_rooms',
         '/item_categories/currency',
         '/item_categories/loot',
+        '/item_categories/scroll',
         '/item_categories/key',
         '/item_categories/labyrinth',
         "/item_categories/dungeon_key",
@@ -3140,9 +3143,9 @@
                         }
                     }
                 }
-                if (MWI_Calculator_ActionDetailPlus.processingTeaComponent) {
-                    MWI_Calculator_ActionDetailPlus.processingTeaComponent.CountSpan.textContent =
-                        (isNaN(skillActionTimes)) ? '∞' : Math.ceil(skillActionTimes * MWI_Calculator_ActionDetailPlus.processingTeaComponent.count).toString();
+                for (const component of MWI_Calculator_ActionDetailPlus.processingTeaComponents) {
+                    component.CountSpan.textContent =
+                        (isNaN(skillActionTimes)) ? '∞' : Math.ceil(skillActionTimes * component.count).toString();
                 }
                 linking = false;
             }
@@ -3267,13 +3270,12 @@
         // 创建所有输出物品组件
         static createOutputItemComponents(outputItems) {
             MWI_Calculator_ActionDetailPlus.outputItemComponents = Array();
-            MWI_Calculator_ActionDetailPlus.processingTeaComponent = null;
+            MWI_Calculator_ActionDetailPlus.processingTeaComponents = [];
             let lastOutputItemComponent = document.querySelector('[class^="SkillActionDetail_maxActionCountInput"]');
             for (const outputItem of outputItems) {
                 if (outputItem.count === 1 && outputItems.length === 1)
                     break; // 仅有一个产出且数量为1时不创建额外输入框
-                const processedItemHrid = [...MWI_Calculator_ActionDetailPlus.processableItemMap.values()].find(v => v === outputItem.itemHrid);
-                if (processedItemHrid) {
+                if (outputItem.processedFrom) {
                     // 加工茶产物
                     const processedItemComponent = MWI_Calculator_ActionDetailPlus.createProcessingTeaComponent(outputItem, outputItems);
                     lastOutputItemComponent.insertAdjacentElement('afterend', processedItemComponent);
@@ -3383,8 +3385,7 @@
             outputItemComponent.count = processedItem.count;
             outputItemComponent.outputItemInput = input;
             MWI_Calculator_ActionDetailPlus.outputItemComponents.push(outputItemComponent);
-            const processableItemHrid = [...MWI_Calculator_ActionDetailPlus.processableItemMap.entries()]
-                .find(([, v]) => v === processedItem.itemHrid)?.[0];
+            const processableItemHrid = processedItem.processedFrom;
             const processableItem = outputItems.find(oi => oi.itemHrid === processableItemHrid);
             const recipeInputItem = MWI_Calculator_ActionDetailPlus.tryGetRecipe(processedItem.itemHrid).inputs[0];
             const slash1 = document.createElement('span');
@@ -3400,7 +3401,7 @@
             const processingTeaComponent = new ProcessingTeaComponent();
             processingTeaComponent.count = processableItem.count / recipeInputItem.count;
             processingTeaComponent.CountSpan = processingTeaSpan;
-            MWI_Calculator_ActionDetailPlus.processingTeaComponent = processingTeaComponent;
+            MWI_Calculator_ActionDetailPlus.processingTeaComponents.push(processingTeaComponent);
             const totalInputWrap = origInputWrap.cloneNode(true);
             const totalInput = totalInputWrap.querySelector('input');
             totalInput.addEventListener('focus', () => { totalInput.select(); });
@@ -3437,27 +3438,42 @@
                     return recipe;
                 }
             }
-            // 检查制造配方
-            const actionTypes = ["cheesesmithing", "crafting", "tailoring", "cooking", "brewing"];
-            for (const actionType of actionTypes) {
-                const actionHrid = `/actions/${actionType}/${itemName}`;
-                if (MWI_Calculator.initClientData?.actionDetailMap?.hasOwnProperty(actionHrid)) {
-                    // 复用 MWI_Calculator_ActionDetailPlus 的计算逻辑以获得输入/输出（考虑茶水等加成在 calculateRequiredItems 中已处理）
-                    const { upgradeItemHrid, inputItems, outputItems } = MWI_Calculator_ActionDetailPlus.calculateActionDetail(actionHrid);
-                    if (upgradeItemHrid) {
-                        inputItems.push({ itemHrid: upgradeItemHrid, count: 1, isUpgradeBase: true });
-                    } // 升级物品固定需求数量1，添加到输入中
-                    let outputCount = 1;
-                    if (outputItems && outputItems.length > 0) {
-                        const matching = outputItems.find(o => o.itemHrid === itemHrid);
-                        if (matching)
-                            outputCount = matching.count || 1;
+            const actionHrid = this.productionActionMap.get(itemHrid);
+            if (!actionHrid) return null;
+            const { upgradeItemHrid, inputItems, outputItems } = this.calculateActionDetail(actionHrid);
+            const output = outputItems.find(o => o.itemHrid === itemHrid);
+            if (!output?.count) return null;
+            if (upgradeItemHrid) {
+                inputItems.push({ itemHrid: upgradeItemHrid, count: 1, isUpgradeBase: true });
+            }
+            return { inputs: inputItems, ...this.getProductionOutputStats(actionHrid, itemHrid, output.count) };
+        }
+        // 从本服行动表建立索引；掉落和固定产出分开，不能把概率掉落当作制造配方。
+        static rebuildActionIndex(actions) {
+            this.productionActionMap = new Map();
+            this.processableItemMap = new Map();
+            this.processableActionMap = new Map();
+            this.renderRecipeCache?.clear();
+            for (const action of Object.values(actions)) {
+                if (action.function === '/action_functions/production') {
+                    const outputs = action.outputItems || [];
+                    for (const output of outputs) this.productionActionMap.set(output.itemHrid, action.hrid);
+                    // 仅基础材料的 2:1 加工；排除二合一装备、护符和升级配方。
+                    if (['/action_categories/cheesesmithing/material', '/action_categories/crafting/lumber',
+                        '/action_categories/tailoring/material'].includes(action.category)
+                        && !action.upgradeItemHrid && action.inputItems?.length === 1 && action.inputItems[0].count === 2
+                        && outputs.length === 1 && outputs[0].count === 1) {
+                        this.processableItemMap.set(action.inputItems[0].itemHrid, outputs[0].itemHrid);
                     }
-                    return { inputs: inputItems,
-                        ...MWI_Calculator_ActionDetailPlus.getProductionOutputStats(actionHrid, itemHrid, outputCount) };
+                } else if (action.function === '/action_functions/gathering') {
+                    for (const drop of action.dropTable || []) {
+                        // 优先单资源行动，避免 100 级混采抢走 80 级原料的原跳转。
+                        if (action.dropTable.length === 1 || !this.processableActionMap.has(drop.itemHrid)) {
+                            this.processableActionMap.set(drop.itemHrid, action.hrid);
+                        }
+                    }
                 }
             }
-            return null;
         }
         // 保底只读取制造配方的固定outputItems，不将三采平均掉落当成保底。
         static getProductionOutputStats(actionHrid, itemHrid, outputCount) {
@@ -3466,8 +3482,7 @@
             const baseOutput = production
                 ? MWI_Calculator_ActionDetailPlus.getActionDetail(actionHrid)?.outputItems?.find(item => item.itemHrid === itemHrid)?.count
                 : 0;
-            const randomOutput = ['cooking', 'brewing'].includes(actionType)
-                && MWI_Calculator_ActionDetailPlus.getActionTypeDrinkSlots(actionType).includes('/items/gourmet_tea');
+            const randomOutput = ['cooking', 'brewing'].includes(actionType) && outputCount > baseOutput;
             return { outputCount, outputStdDev: randomOutput ? 0.3 * outputCount : 0,
                 minimumOutputCount: Number.isFinite(baseOutput) && baseOutput > 0 ? baseOutput : 0 };
         }
@@ -3484,38 +3499,53 @@
             const upgradeItemHrid = actionDetail.upgradeItemHrid;
             const inputItems = actionDetail.inputItems ? JSON.parse(JSON.stringify(actionDetail.inputItems)) : Array();
             const outputItems = actionDetail.outputItems ? JSON.parse(JSON.stringify(actionDetail.outputItems)) : Array();
-            const drinkSlots = MWI_Calculator_ActionDetailPlus.getActionTypeDrinkSlots(actionType);
-            const drinkConcentration = MWI_Calculator_ActionDetailPlus.getDrinkConcentration();
-            // console.log('MWI_Calculator_ActionDetailPlus: 获取到茶列表', drinkSlots, drinkConcentration);
-            // 检查采集数量加成
-            const gatheringBuff = (drinkSlots?.some(itemHrid => itemHrid === '/items/gathering_tea') ? 0.15 * drinkConcentration : 0)
-                + MWI_Calculator_ActionDetailPlus.getEquipmentGatheringBuff() + MWI_Calculator_ActionDetailPlus.getCommunityGatheringBuff();
-            // 检查加工茶加成
-            const processingBuff = (drinkSlots?.some(itemHrid => itemHrid === '/items/processing_tea') ? 0.15 * drinkConcentration : 0);
-            // 检查美食茶加成
-            const gourmetBuff = (drinkSlots?.some(itemHrid => itemHrid === '/items/gourmet_tea') ? 0.12 * drinkConcentration : 0);
-            // 检查工匠茶加成
-            const artisanBuff = (drinkSlots?.some(itemHrid => itemHrid === '/items/artisan_tea') ? 0.1 * drinkConcentration : 0);
-            if (['milking', 'foraging', 'woodcutting', /*'cheesesmithing', 'crafting', 'tailoring', 'cooking', 'brewing'*/].includes(actionType)) {
-                const dropTable = actionDetail.dropTable;
-                for (const dropItem of dropTable) {
-                    const averageCount = dropItem.dropRate * (dropItem.minCount + dropItem.maxCount) / 2 * (1 + gatheringBuff);
-                    const processedItemHrid = MWI_Calculator_ActionDetailPlus.processableItemMap.get(dropItem.itemHrid);
-                    if (processedItemHrid) {
-                        outputItems.push({ itemHrid: dropItem.itemHrid, count: averageCount * (1 - processingBuff), });
-                        outputItems.push({ itemHrid: processedItemHrid, count: averageCount * processingBuff / 2, });
+            // 与游戏详情面板相同，优先使用当前行动的实际增益（含卷轴、装备和符石）。
+            const state = MWI_Calculator.gameObject?.state;
+            const typeBuffs = state?.skillingActionTypeBuffsDict?.[actionDetail.type];
+            const buffs = Array.isArray(typeBuffs)
+                ? [...typeBuffs, ...(state.skillingActionHridBuffsDict?.[actionHrid] || [])] : null;
+            const flat = type => buffs?.reduce((sum, b) =>
+                b.typeHrid === '/buff_types/' + type ? sum + (b.flatBoost || 0) : sum, 0);
+            const drinks = buffs ? [] : this.getActionTypeDrinkSlots(actionType);
+            const tea = type => {
+                const id = '/items/' + type + '_tea';
+                if (!drinks.includes(id)) return 0;
+                const effects = MWI_Calculator.initClientData.itemDetailMap[id]?.consumableDetail?.buffs;
+                return (effects?.find(b => b.typeHrid === '/buff_types/' + type)?.flatBoost || 0) * this.getDrinkConcentration();
+            };
+            const gourmetBuff = flat('gourmet') ?? tea('gourmet');
+            const artisanBuff = flat('artisan') ?? tea('artisan');
+            if (actionDetail.function === '/action_functions/gathering') {
+                const gathering = flat('gathering') ?? (tea('gathering') + this.getEquipmentGatheringBuff() + this.getCommunityGatheringBuff());
+                const processing = Math.min(1, Math.max(0, flat('processing') ?? tea('processing')));
+                const rareFind = flat('rare_find') ?? 0;
+                for (const drop of actionDetail.dropTable || []) {
+                    const processed = this.processableItemMap.get(drop.itemHrid);
+                    const rate = processed ? processing : 0;
+                    const avg = drop.dropRate * (drop.minCount + drop.maxCount) / 2 * (1 + gathering);
+                    const raw = { itemHrid: drop.itemHrid, count: avg * (1 - rate) };
+                    // 100 级同名原料有普通和稀有两条独立来源。稀有掉落只受稀有发现加成。
+                    const rare = actionDetail.rareDropTable?.find(r => r.itemHrid === drop.itemHrid);
+                    if (rare) {
+                        const p = rare.dropRate * (1 + rareFind);
+                        raw.count += p * (rare.minCount + rare.maxCount) / 2;
+                        // 单件概率掉落的方差远大于原先的 0.3μ 估算，按两次独立判定近似。
+                        const q = drop.dropRate * (1 - rate);
+                        raw.stdDev = Math.sqrt(q * (1 - q) * (1 + gathering) ** 2 + p * Math.max(0, 1 - p));
                     }
-                    else {
-                        outputItems.push({ itemHrid: dropItem.itemHrid, count: averageCount, });
+                    outputItems.push(raw);
+                    if (processed) {
+                        // 奇数末件按 50% 出一件，期望仍为 2:1。
+                        outputItems.push({ itemHrid: processed, count: avg * rate / 2, processedFrom: drop.itemHrid });
                     }
                 }
             }
-            if ([/*'milking', 'foraging', 'woodcutting', 'cheesesmithing', 'crafting', 'tailoring',*/ 'cooking', 'brewing'].includes(actionType)) {
+            if (['cooking', 'brewing'].includes(actionType)) {
                 for (const outputItem of outputItems) {
                     outputItem.count = outputItem.count * (1 + gourmetBuff);
                 }
             }
-            if ([/*'milking', 'foraging', 'woodcutting',*/ 'cheesesmithing', 'crafting', 'tailoring', 'cooking', 'brewing'].includes(actionType)) {
+            if (actionDetail.function === '/action_functions/production') {
                 for (const inputItem of inputItems) {
                     inputItem.count = inputItem.count * (1 - artisanBuff);
                     // 仅工匠茶的非整数消耗有随机取整方差；过滤浮点误差。
@@ -3542,26 +3572,8 @@
         }
         // 获取动作类型对应的饮品栏物品列表
         static getActionTypeDrinkSlots(actionType) {
-            if (!actionType) {
-                return [];
-            }
-            const drinkSlots = [];
-            MWI_Calculator.gameObject?.state?.actionTypeDrinkSlotsDict?.[`/action_types/${actionType}`].forEach(drink => {
-                if (drink && drink.itemHrid) {
-                    drinkSlots.push(drink.itemHrid);
-                }
-            });
-            // 对三采添加对应的工匠茶数据用于计算加工数量
-            const processActionType = { milking: 'cheesesmithing', foraging: 'tailoring', woodcutting: 'crafting' }[actionType] || null;
-            if (processActionType) {
-                const processDrinkSlots = MWI_Calculator.gameObject?.state?.actionTypeDrinkSlotsDict?.[`/action_types/${processActionType}`];
-                processDrinkSlots.forEach(drink => {
-                    if (drink && drink.itemHrid == '/items/artisan_tea') {
-                        drinkSlots.push(drink.itemHrid);
-                    }
-                });
-            }
-            return drinkSlots;
+            const slots = MWI_Calculator.gameObject?.state?.actionTypeDrinkSlotsDict?.['/action_types/' + actionType];
+            return (slots || []).map(drink => drink?.itemHrid).filter(Boolean);
         }
         // 获取饮品浓缩倍率
         static getDrinkConcentration() {
@@ -3618,53 +3630,6 @@
             return 0;
         }
     }
-    MWI_Calculator_ActionDetailPlus.processableActionMap = new Map([
-        ["/items/milk", "/actions/milking/cow"],
-        ["/items/verdant_milk", "/actions/milking/verdant_cow"],
-        ["/items/azure_milk", "/actions/milking/azure_cow"],
-        ["/items/burble_milk", "/actions/milking/burble_cow"],
-        ["/items/crimson_milk", "/actions/milking/crimson_cow"],
-        ["/items/rainbow_milk", "/actions/milking/unicow"],
-        ["/items/holy_milk", "/actions/milking/holy_cow"],
-        ["/items/log", "/actions/woodcutting/tree"],
-        ["/items/birch_log", "/actions/woodcutting/birch_tree"],
-        ["/items/cedar_log", "/actions/woodcutting/cedar_tree"],
-        ["/items/purpleheart_log", "/actions/woodcutting/purpleheart_tree"],
-        ["/items/ginkgo_log", "/actions/woodcutting/ginkgo_tree"],
-        ["/items/redwood_log", "/actions/woodcutting/redwood_tree"],
-        ["/items/arcane_log", "/actions/woodcutting/arcane_tree"],
-        ["/items/cotton", "/actions/foraging/cotton"],
-        ["/items/flax", "/actions/foraging/flax"],
-        ["/items/bamboo_branch", "/actions/foraging/bamboo_branch"],
-        ["/items/cocoon", "/actions/foraging/cocoon"],
-        ["/items/radiant_fiber", "/actions/foraging/radiant_fiber"]
-    ]);
-    MWI_Calculator_ActionDetailPlus.processableItemMap = new Map([
-        ["/items/milk", "/items/cheese"],
-        ["/items/verdant_milk", "/items/verdant_cheese"],
-        ["/items/azure_milk", "/items/azure_cheese"],
-        ["/items/burble_milk", "/items/burble_cheese"],
-        ["/items/crimson_milk", "/items/crimson_cheese"],
-        ["/items/rainbow_milk", "/items/rainbow_cheese"],
-        ["/items/holy_milk", "/items/holy_cheese"],
-        ["/items/log", "/items/lumber"],
-        ["/items/birch_log", "/items/birch_lumber"],
-        ["/items/cedar_log", "/items/cedar_lumber"],
-        ["/items/purpleheart_log", "/items/purpleheart_lumber"],
-        ["/items/ginkgo_log", "/items/ginkgo_lumber"],
-        ["/items/redwood_log", "/items/redwood_lumber"],
-        ["/items/arcane_log", "/items/arcane_lumber"],
-        ["/items/cotton", "/items/cotton_fabric"],
-        ["/items/flax", "/items/linen_fabric"],
-        ["/items/bamboo_branch", "/items/bamboo_fabric"],
-        ["/items/cocoon", "/items/silk_fabric"],
-        ["/items/radiant_fiber", "/items/radiant_fabric"],
-        ["/items/rough_hide", "/items/rough_leather"],
-        ["/items/reptile_hide", "/items/reptile_leather"],
-        ["/items/gobo_hide", "/items/gobo_leather"],
-        ["/items/beast_hide", "/items/beast_leather"],
-        ["/items/umbral_hide", "/items/umbral_leather"]
-    ]);
     //#endregion
     //#region Utils
     class MWI_Calculator_Utils {
@@ -3709,13 +3674,31 @@
         static getSortIndexByHouseRoomHrid(hrid) {
             return (MWI_Calculator.initClientData?.houseRoomDetailMap?.[hrid]?.sortIndex || 0) - 9999;
         }
+        // 页面已加载的同源图集优先，避免重新打包后继续请求过期的文件名。
+        static refreshSprites() {
+            this.sprites = {
+                items: '/static/media/items_sprite.98a5518f.svg',
+                skills: '/static/media/skills_sprite.3bb4d936.svg',
+                misc: '/static/media/misc_sprite.f194f31e.svg'
+            };
+            const remember = href => {
+                if (!href?.includes('_sprite.')) return;
+                try {
+                    const url = new URL(href, location.href);
+                    const match = url.pathname.match(/^\/static\/media\/(items|skills|misc)_sprite\.[\w-]+\.svg$/);
+                    if (match && url.origin === location.origin) this.sprites[match[1]] = url.pathname;
+                } catch { /* 忽略无效引用 */ }
+            };
+            for (const entry of performance.getEntriesByType('resource')) remember(entry.name);
+            for (const use of document.querySelectorAll('svg use')) remember(use.href?.baseVal);
+        }
         // 获取物品图标链接
         static getIconHrefByItemHrid(itemHrid) {
-            return '/static/media/items_sprite.9c39e2ec.svg#' + (itemHrid.split('/').pop() || '');
+            return this.sprites.items + '#' + (itemHrid.split('/').pop() || '');
         }
         // 获取技能图标链接
         static getIconHrefBySkillHrid(skillHrid) {
-            return '/static/media/skills_sprite.3bb4d936.svg#' + (skillHrid.split('/').pop() || '');
+            return this.sprites.skills + '#' + (skillHrid.split('/').pop() || '');
         }
         // 获取房屋图标链接
         static getIconHrefByHouseRoomHrid(houseRoomHrid) {
@@ -3723,7 +3706,7 @@
         }
         // 获取杂项图标链接
         static getIconHrefByMiscHrid(hrid) {
-            return '/static/media/misc_sprite.6fa5e97c.svg#' + (hrid.split('/').pop() || '');
+            return this.sprites.misc + '#' + (hrid.split('/').pop() || '');
         }
         // 创建图标SVG元素
         static createIconSvg(iconHref) {
@@ -4003,6 +3986,12 @@
                 if (!obj || typeof obj !== 'object')
                     return;
                 const msgObj = obj;
+                // 更新时 GamePage 可能先挂载、随后才收到本服的新公共数据。
+                if (msgObj.type === 'init_client_data' && msgObj.itemDetailMap && msgObj.actionDetailMap) {
+                    MWI_Calculator.applyClientData(msgObj);
+                    if (MWI_Calculator.initialized) MWI_Calculator_Calculator.scheduleRender();
+                    return;
+                }
                 // 处理角色初始化消息（使用双重断言）
                 if (msgObj.type === "init_character_data" && Array.isArray(msgObj.characterItems)) {
                     MWI_Calculator.handleInitCharacterData(obj);
@@ -4068,21 +4057,29 @@
             });
             observer.observe(document.body, { childList: true, subtree: true });
         }
+        static applyClientData(data) {
+            MWI_Calculator.initClientData = data;
+            MWI_Calculator_ActionDetailPlus.rebuildActionIndex(data.actionDetailMap);
+            MWI_Calculator_Utils.refreshSprites();
+        }
         // 初始化
-        static initialize() {
+        static initialize(attempt = 0) {
+            if (MWI_Calculator.initialized) return;
             MWI_Calculator.gameObject = MWI_Calculator.getGameObject();
-            MWI_Calculator.initClientData = MWI_Calculator.getInitClientData();
-            if (!MWI_Calculator.gameObject || !MWI_Calculator.initClientData) {
+            const data = MWI_Calculator.initClientData || MWI_Calculator.getInitClientData();
+            if (!MWI_Calculator.gameObject || !data?.itemDetailMap || !data?.actionDetailMap) {
+                if (attempt < 100) return setTimeout(() => MWI_Calculator.initialize(attempt + 1), 100);
                 console.error("[MWI_Calculator] 初始化失败");
                 return;
             }
+            MWI_Calculator.applyClientData(data);
             MWI_Calculator_Calculator.prepareCharacterSession(MWI_Calculator_Calculator.getSessionCharacterID());
             MWI_Calculator.initialized = true;
             MWI_Calculator_ActionDetailPlus.initialize();
             MWI_Calculator_Calculator.initialize();
             MWI_Calculator.syncCharacterSession();
             console.log("[MWI_Calculator] 已初始化");
-            console.log(MWI_Calculator.gameObject, MWI_Calculator.initClientData);
+            console.log('[MWI_Calculator] 游戏数据', data.gameVersion);
         }
         // 获取游戏主组件实例
         static getGameObject() {
@@ -4101,11 +4098,11 @@
         // 获取初始化客户端数据
         static getInitClientData() {
             const compressedData = localStorage.getItem("initClientData");
-            if (compressedData) {
-                const decompressedData = LZString.decompressFromUTF16(compressedData);
-                return JSON.parse(decompressedData);
-            }
-            return null;
+            if (!compressedData) return null;
+            try {
+                const json = compressedData.trimStart().startsWith('{') ? compressedData : LZString.decompressFromUTF16(compressedData);
+                return JSON.parse(json);
+            } catch { return null; }
         }
     }
     MWI_Calculator.gameObject = null;
