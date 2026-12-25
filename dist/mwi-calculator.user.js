@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         [银河奶牛]生产制作计算器
-// @version      0.1.9
+// @version      0.1.10
 // @namespace    http://tampermonkey.net/
 // @description  银河奶牛计算器，自动计算需求缺口，一键跳转到制作、购买。Calculator for MilkyWayIdle，Automatically calculate supply-demand gaps and navigate to production or purchasing with a single click.
 // @author       RERoger
@@ -27,6 +27,10 @@
     const MWI_Calculator_UITheme = Object.freeze({
         surface: '#2c2e45',          // 默认列表、已完成条目：44,46,69
         heading: '#393a5b',          // 已完成标题：57,58,91
+        taskHeading: '#6746A6',      // 任务主标题：与紫色任务旗帜呼应
+        taskSurface: '#422F70',
+        taskOnHover: '#198E59',
+        taskOffHover: '#51537D',
         activeHeading: '#147147',    // 已启用、未全部完成标题：20,113,71
         pending: '#0E4F32',          // 有效且未完成条目：14,79,50
         disabledSurface: '#636363',  // 未勾选/零目标/分类禁用：99,99,99
@@ -158,6 +162,10 @@
             details.style.background = state === 'inactive' ? colors.disabledSurface : colors.surface;
             summary.style.background = state === 'inactive' ? colors.disabledHeading
                 : state === 'pending' ? colors.activeHeading : colors.heading;
+        }
+        static paintShortage(element, inputs, getShortage) {
+            const missing = inputs?.some(input => getShortage(input.itemHrid) > 0);
+            element.style.background = missing ? '' : MWI_Calculator_UITheme.activeHeading;
         }
         static styleDangerButton(button, hasText = false) {
             button.type = 'button';
@@ -312,11 +320,9 @@
                     this.shortageSpan.textContent = newText;
                 }
                 if (this.shortageCount > 0) {
-                    let inputShortageCount = 0;
-                    MWI_Calculator_ActionDetailPlus.tryGetRecipe(this.itemHrid)?.inputs?.forEach(input => {
-                        inputShortageCount += MWI_Calculator_Calculator.requiredItemsMap.get(input.itemHrid)?.shortageCount || 0;
-                    });
-                    this.shortageDisplayElement.style.background = (inputShortageCount === 0 ? MWI_Calculator_UITheme.activeHeading : '');
+                    MWI_Calculator_UI.paintShortage(this.shortageDisplayElement,
+                        MWI_Calculator_ActionDetailPlus.tryGetRecipe(this.itemHrid)?.inputs,
+                        hrid => MWI_Calculator_Calculator.requiredItemsMap.get(hrid)?.shortageCount);
                     this.shortageDisplayElement.style.display = 'flex';
                 }
                 else {
@@ -411,6 +417,7 @@
             this.pendingCharacterID = id;
             this.activeCharacterID = null;
             this.characterDataLoaded = false;
+            MWI_Calculator_Tasks.reset();
             this.resetCharacterView();
         }
         static tryLoadActiveCharacter() {
@@ -959,8 +966,11 @@
             }, 300);
         }
         // 计算所有所需材料
-        static calculateAllRequiredItems(inventoryMap, { enhancedInventory = null, downgradeItems = null } = {}) {
+        static calculateAllRequiredItems(inventoryMap, { enhancedInventory = null, downgradeItems = null, taskInputs = null, gross = null } = {}) {
             const result = new Map();
+            // 任务以行动的消耗为起点；不套用普通目标或购买清单的“仅成品”截断。
+            const finishedOnly = !taskInputs && this.houseAcquisitionMode === 'buy' && this.showIntermediateProducts === false;
+            const redundant = !finishedOnly && this.materialPlanningMode === 'redundant';
             const queueMap = new Map();
             // 各用途分别计数，但同一物品仍合并展开配方，避免重复取整。
             const enqueue = (itemHrid, count, purpose = 'material') => {
@@ -990,7 +1000,9 @@
                 }
                 return remaining;
             };
-            this.targetItemsMap.forEach(targetItem => {
+            if (taskInputs) {
+                for (const input of taskInputs) enqueue(input.itemHrid, input.count, input.isUpgradeBase ? 'upgrade' : 'material');
+            } else this.targetItemsMap.forEach(targetItem => {
                 if (!targetItem.needCalc || !this.targetItemCategoryMap.get(targetItem.categoryHrid)?.needCalc) return;
                 if (targetItem.itemHrid.includes('/house_rooms/')) {
                     const currentLevel = MWI_Calculator.gameObject.state.characterHouseRoomDict?.[targetItem.itemHrid]?.level || 0;
@@ -1008,7 +1020,7 @@
             for (let i = 0; i < pending.length; i++) {
                 const hrid = pending[i];
                 if (recipes.has(hrid)) continue;
-                const stop = this.houseAcquisitionMode === 'buy' && this.showIntermediateProducts === false
+                const stop = finishedOnly
                     && MWI_Calculator.initClientData?.itemDetailMap?.[hrid]?.isTradable === true;
                 const recipe = stop ? null : MWI_Calculator_ActionDetailPlus.tryGetRecipe(hrid);
                 recipes.set(hrid, recipe);
@@ -1033,6 +1045,7 @@
                     (rank.get(hrid) ?? Infinity) < (rank.get(best) ?? Infinity) ? hrid : best);
                 const needs = queueMap.get(itemHrid);
                 queueMap.delete(itemHrid);
+                gross?.set(itemHrid, needs.target + needs.material + needs.upgrade);
                 // 先满足最终目标，再把强化库存留给升级基底，最后分配普通材料。
                 let available = Math.max(0, inventoryMap.get(itemHrid) || 0);
                 const targetUsed = Math.min(available, needs.target);
@@ -1049,12 +1062,9 @@
                 if (!(remain > 0)) continue;
                 result.set(itemHrid, (result.get(itemHrid) || 0) + remain);
                 // 仅成品只在可交易物品处停止；不可交易产品继续展开可购买材料。
-                if (this.houseAcquisitionMode === 'buy' && this.showIntermediateProducts === false
-                    && MWI_Calculator.initClientData?.itemDetailMap?.[itemHrid]?.isTradable === true) continue;
                 const recipe = recipes.get(itemHrid);
                 if (!recipe) continue;
-                const redundant = (this.houseAcquisitionMode !== 'buy' || this.showIntermediateProducts !== false) && this.materialPlanningMode === 'redundant';
-                const times = this.getProductionActionCount(recipe, remain);
+                const times = this.getProductionActionCount(recipe, remain, redundant);
                 for (const input of recipe.inputs) {
                     const amount = redundant ? this.getMaterialBudget(input.count, times, input.consumptionVariance || 0) : input.count * times;
                     enqueue(input.itemHrid, amount, input.isUpgradeBase ? 'upgrade' : 'material');
@@ -1081,6 +1091,7 @@
                 });
             };
             this.mountObserver = new MutationObserver(records => {
+                MWI_Calculator_Tasks.observeBoard(records);
                 // 兜底：游戏通过键盘/程序化方式切换了页签（不触发 click 捕获）时主动交还控制权，
                 // 避免游戏面板被我们写过的 inline display 压住 → 该显示的面板空白。
                 // ⚠️ 只认 class 里"出现" Mui-selected 的记录：
@@ -1147,6 +1158,25 @@
             const style = document.createElement('style');
             style.id = 'mwi-calculator-responsive-style';
             style.textContent = `
+                [class*="TasksPanel_taskBoardInfo"]:has(.mwi-task-toggle),
+                [class*="TasksPanel_taskSlotCount"]:has(.mwi-task-toggle) { flex-wrap:wrap; row-gap:3px; }
+                /* 沿用原生小按钮的布局、间距及 :hover 规则，开关只替换局部色值。 */
+                .mwi-task-toggle {
+                    --color-primary:${MWI_Calculator_UITheme.heading};
+                    --color-primary-hover:${MWI_Calculator_UITheme.taskOffHover};
+                }
+                .mwi-task-toggle[aria-checked="true"] {
+                    --color-primary:${MWI_Calculator_UITheme.activeHeading};
+                    --color-primary-hover:${MWI_Calculator_UITheme.taskOnHover};
+                }
+                @media (prefers-reduced-motion: no-preference) {
+                    [class*="TasksPanel_taskSlotCount"]:has(> .mwi-task-toggle) > button {
+                        transition:background-color 160ms ease;
+                    }
+                }
+                #mwi-calculator-panel .mwi-tasks { padding:2px; }
+                #mwi-calculator-panel .mwi-tasks[hidden],
+                #mwi-calculator-panel .mwi-tasks > details[hidden] { display:none !important; }
                 :has(> #mwi-calculator-tab) { overflow-x:auto; max-width:100%; min-width:0; }
                 #mwi-calculator-tab { flex-shrink:0; white-space:nowrap; }
                 #mwi-calculator-tab[aria-selected="true"] { color:#00c6ff; font-weight:bold; }
@@ -1266,6 +1296,7 @@
             return candidates.find(candidate => candidate.navigation === this.calculatorMount?.navigation) || candidates[0];
         }
         static createCalculatorUI() {
+            MWI_Calculator_Tasks.syncToggle();
             const found = this.findCalculatorMount();
             if (!found) return;
             if (this.tabPanel) this.tryLoadActiveCharacter();
@@ -1475,6 +1506,7 @@
             rightDiv.style.width = '40%';
             rightDiv.style.padding = '0px 2px';
             rightDiv.appendChild(MWI_Calculator_Calculator.createHouseAcquisitionModeSelector());
+            rightDiv.appendChild(MWI_Calculator_Tasks.createSection());
             rightDiv.appendChild(this.createDowngradeSection());
             const shortageItemDetails = document.createElement('details');
             shortageItemDetails.style.background = '#902f10';
@@ -2337,6 +2369,7 @@
             }
         }
         static renderVisibleItems() {
+            MWI_Calculator_Tasks.render();
             const targetGroups = this.groupItems(this.targetItemsMap.values());
             MWI_Calculator_Calculator.targetItemCategoryMap.forEach((category) => {
                 category.updateDisplayElement(targetGroups.get(category.categoryHrid) || []);
@@ -2995,9 +3028,9 @@
             return false;
         }
         // 制作备料与跳转共用：冗余取概率次数，极限取平均次数；均不超过保底次数。
-        static getProductionActionCount(recipe, target) {
+        static getProductionActionCount(recipe, target, redundant = (this.houseAcquisitionMode !== 'buy' || this.showIntermediateProducts !== false) && this.materialPlanningMode === 'redundant') {
             const count = this.getRequiredTrials999(recipe.outputCount, target,
-                (this.houseAcquisitionMode !== 'buy' || this.showIntermediateProducts !== false) && this.materialPlanningMode === 'redundant' ? (recipe.outputStdDev || 0) : 0);
+                redundant ? (recipe.outputStdDev || 0) : 0);
             const minimum = recipe.minimumOutputCount;
             return Number.isFinite(minimum) && minimum > 0
                 ? Math.min(count, Math.max(0, Math.ceil(target / minimum))) : count;
@@ -3049,6 +3082,222 @@
     MWI_Calculator_Calculator.marketAutoFillObserver = null;
     MWI_Calculator_Calculator.marketAutoFillTimer = null;
     //#endregion
+    // 同一账号共用开关。任务、配方与库存始终从当前角色快照重建，不写入普通目标。
+    class MWI_Calculator_Tasks {
+        static slotSelector = '[class*="TasksPanel_taskSlotCount"]';
+        static getAccountID() {
+            return MWI_Calculator_Calculator.normalizeCharacterID(MWI_Calculator.gameObject?.state?.user?.id);
+        }
+        static reset() {
+            this.characterID = null;
+            this.accountID = null;
+            this.enabled = false;
+            this.toggle?.remove();
+            this.toggle = null;
+            if (this.frame) cancelAnimationFrame(this.frame);
+            this.frame = null;
+            if (this.section) {
+                this.section.hidden = true;
+                for (const group of this.groups) {
+                    group.details.hidden = true;
+                    group.body.replaceChildren();
+                }
+            }
+        }
+        static syncToggle() {
+            const C = MWI_Calculator_Calculator;
+            const id = C.getLiveCharacterID();
+            const account = this.getAccountID();
+            if (!id || id !== C.getSessionCharacterID() || !account) {
+                if (this.characterID) this.reset();
+                return;
+            }
+            const key = 'MWI_Calculator_TaskImport_Account_' + account;
+            if (id !== this.characterID || account !== this.accountID) {
+                this.reset();
+                // 首次按账号读取时继承旧角色显式设置，不能把 false 当成未设置。
+                const saved = GM_getValue(key, null);
+                if (typeof saved === 'boolean') this.enabled = saved;
+                else {
+                    this.enabled = GM_getValue('MWI_Calculator_TaskImport_' + id, true) !== false;
+                    GM_setValue(key, this.enabled);
+                }
+                this.characterID = id;
+                this.accountID = account;
+                C.renderDirty = true;
+            }
+            const slot = document.querySelector(this.slotSelector);
+            if (!slot) return;
+            if (!this.toggle) {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.setAttribute('role', 'switch');
+                const zh = MWI_Calculator_I18n.isChinese();
+                button.title = zh ? '前往计算器页签查看任务和材料缺口' : 'View tasks and shortages in the calculator tab.';
+                const updateLabel = () => {
+                    button.textContent = zh ? (this.enabled ? '任务计算器：开' : '任务计算器：关')
+                        : (this.enabled ? 'Task calculator: On' : 'Task calculator: Off');
+                    button.setAttribute('aria-checked', String(this.enabled));
+                };
+                button.addEventListener('click', event => {
+                    event.stopPropagation();
+                    if (id !== C.getLiveCharacterID() || id !== C.getSessionCharacterID()
+                        || account !== this.getAccountID() || button !== this.toggle) return;
+                    GM_setValue(key, !this.enabled);
+                    this.enabled = !this.enabled;
+                    updateLabel();
+                    if (this.section && !this.enabled) this.section.hidden = true;
+                    this.refresh();
+                });
+                updateLabel();
+                this.toggle = button;
+            }
+            // 只复用升级容量的样式类，不复制购买行为。满容量时从其他小按钮提取基础类。
+            const capacity = slot.querySelector(':scope > button:not(.mwi-task-toggle)');
+            if (capacity) this.smallButtonClasses = capacity.className;
+            else if (!this.smallButtonClasses) {
+                const sample = document.querySelector('button[class*="Button_small__"]:not(.mwi-task-toggle)');
+                if (sample) this.smallButtonClasses = [...sample.classList]
+                    .filter(name => /^Button_(button|small)__/.test(name)).join(' ');
+            }
+            const classes = ((this.smallButtonClasses || '') + ' mwi-task-toggle').trim();
+            if (this.toggle.className !== classes) this.toggle.className = classes;
+            if (slot.lastElementChild !== this.toggle) slot.appendChild(this.toggle);
+        }
+        static observeBoard(records) {
+            for (const record of records) {
+                if (record.type !== 'childList' || record.target.closest?.('#mwi-calculator-panel')) continue;
+                if (record.target.matches?.(this.slotSelector) || (!this.toggle?.isConnected && [...record.addedNodes].some(node =>
+                    node.nodeType === 1 && (node.matches(this.slotSelector) || node.querySelector(this.slotSelector))))) {
+                    this.syncToggle();
+                }
+                if (this.enabled && record.target.closest?.('[class*="TasksPanel_taskList"]')) {
+                    this.refresh();
+                }
+            }
+        }
+        static refresh() {
+            const C = MWI_Calculator_Calculator;
+            C.renderDirty = true;
+            if (!this.enabled || this.frame || !C.isPanelVisible()) return;
+            // 消息钩子早于 React 处理；下一帧再读替换后的 Map。隐藏面板在下次打开时读最新值。
+            const generation = C.characterGeneration;
+            this.frame = requestAnimationFrame(() => {
+                this.frame = null;
+                if (generation !== C.characterGeneration || !this.enabled || !C.canUseCharacterData()) return;
+                C.renderItemsDisplay();
+            });
+        }
+        static plan(quests, inventory, enhancedInventory) {
+            const actions = new Map(), taskInputs = [], gross = new Map();
+            const A = MWI_Calculator_ActionDetailPlus, C = MWI_Calculator_Calculator;
+            for (const q of quests) {
+                if (q?.category !== '/quest_category/random_task' || q.type !== '/quest_type/action'
+                    || q.status !== '/quest_status/in_progress') continue;
+                const remaining = q.goalCount - q.currentCount;
+                const action = A.getActionDetail(q.actionHrid);
+                if (!Number.isSafeInteger(remaining) || remaining <= 0 || !action
+                    || action.type === '/action_types/combat' || action.function === '/action_functions/combat') continue;
+                // 同一行动的不同任务顺序消耗次数；合并后再按行动计算工匠增益和余量。
+                const row = actions.get(q.actionHrid) || { actionHrid: q.actionHrid, action, count: 0, parts: [], inputs: [] };
+                row.count += remaining;
+                row.parts.push(remaining);
+                actions.set(q.actionHrid, row);
+            }
+            for (const row of actions.values()) {
+                if (row.action.function === '/action_functions/gathering') continue;
+                const detail = row.action.function === '/action_functions/production'
+                    ? A.calculateActionDetail(row.actionHrid) : row.action;
+                for (const input of detail.inputItems || []) {
+                    const count = C.materialPlanningMode === 'redundant'
+                        ? C.getMaterialBudget(input.count, row.count, input.consumptionVariance)
+                        : input.count * row.count;
+                    if (count > 0) row.inputs.push({ itemHrid: input.itemHrid, count });
+                }
+                if (detail.upgradeItemHrid) row.inputs.push({ itemHrid: detail.upgradeItemHrid, count: row.count, isUpgradeBase: true });
+                taskInputs.push(...row.inputs);
+            }
+            // 成品库存不抵行动次数；仅消耗品和升级基底送入共用的配方图，所有任务共扣一次库存。
+            const shortages = C.calculateAllRequiredItems(new Map(inventory), { taskInputs, enhancedInventory, gross });
+            return { actions, gross, shortages };
+        }
+        static createSection() {
+            const zh = MWI_Calculator_I18n.isChinese();
+            const { details, summary } = MWI_Calculator_UI.createCategory(zh ? '任务' : 'Tasks', () => {});
+            details.className = 'mwi-tasks';
+            details.style.background = MWI_Calculator_UITheme.taskSurface;
+            summary.style.background = MWI_Calculator_UITheme.taskHeading;
+            summary.style.color = MWI_Calculator_UITheme.onAction;
+            summary.style.fontWeight = 'bold';
+            details.hidden = true;
+            this.section = details;
+            this.groups = (zh ? ['目标', '材料', '资源'] : ['Targets', 'Materials', 'Resources']).map(name => {
+                const group = MWI_Calculator_UI.createCategory(name, () => {});
+                group.details.hidden = true;
+                group.body = document.createElement('div');
+                group.details.appendChild(group.body);
+                details.appendChild(group.details);
+                return group;
+            });
+            return details;
+        }
+        static render() {
+            if (!this.section) return;
+            const C = MWI_Calculator_Calculator, A = MWI_Calculator_ActionDetailPlus;
+            const I = MWI_Calculator_I18n, U = MWI_Calculator_Utils, zh = I.isChinese();
+            if (!this.enabled || this.characterID !== C.getLiveCharacterID() || this.accountID !== this.getAccountID()) {
+                this.section.hidden = true;
+                return;
+            }
+            const quests = MWI_Calculator.gameObject.state.characterQuestMap;
+            const inventory = MWI_Calculator_ItemsMap.getInventoryMap();
+            const { actions, gross, shortages } = this.plan(quests?.values?.() || [], inventory,
+                MWI_Calculator_ItemsMap.getEnhancedInventoryMap());
+            const rows = [[], [], []];
+            const add = (index, item, inputs, quantity, title, navigate) => {
+                C.createShortageItemDisplayElement(item, navigate);
+                item.shortageSpan.textContent = quantity;
+                if (index === 0) {
+                    const unit = document.createElement('span');
+                    unit.className = 'mwi-task-unit';
+                    unit.textContent = zh ? '次' : '×';
+                    unit.style.cssText = 'align-self:center; flex:none; margin:0 3px 0 4px';
+                    item.shortageSpan.after(unit);
+                }
+                item.shortageDisplayElement.title = title;
+                item.itemJumpButton.title = title;
+                MWI_Calculator_UI.paintShortage(item.shortageDisplayElement, inputs, hrid => shortages.get(hrid));
+                rows[index].push(item.shortageDisplayElement);
+            };
+            for (const { actionHrid, action, count, inputs, parts } of actions.values()) {
+                const output = action.outputItems?.[0]?.itemHrid;
+                const iconHref = output ? U.getIconHrefByItemHrid(output) : U.getIconHrefBySkillHrid(action.type);
+                const name = I.getName(actionHrid, 'actionNames');
+                const displayName = name === actionHrid ? action.name || actionHrid : name;
+                const title = displayName + (zh ? ' · 剩余 ' : ' · Remaining ') + parts.join(' + ')
+                    + (parts.length > 1 ? ' = ' + count : '');
+                add(0, { displayName, iconHref }, inputs, count, title, () => {
+                    if (this.enabled && C.canUseCharacterData()) MWI_Calculator.gameObject.handleGoToAction(actionHrid, count);
+                });
+            }
+            for (const [hrid, gap] of shortages) {
+                const item = new RequiredItem(hrid, gross.get(hrid), gap, 0);
+                const recipe = A.tryGetRecipe(hrid);
+                const index = recipe || item.categoryHrid === '/item_categories/materials' ? 1 : 2;
+                const title = item.displayName + (zh ? ' · 需求 ' : ' · Required ') + U.formatNumber(item.count)
+                    + (zh ? ' · 库存 ' : ' · Stock ') + U.formatNumber(inventory.get(hrid) || 0)
+                    + (zh ? ' · 缺口 ' : ' · Short ') + U.formatNumber(gap);
+                add(index, item, recipe?.inputs, U.formatNumber(gap), title);
+            }
+            // 与「缺口」一致：分类标题沿用默认底色，仅物品行按备料状态着色。
+            this.groups.forEach(({ details, body }, index) => {
+                const items = rows[index];
+                details.hidden = items.length === 0;
+                body.replaceChildren(...items);
+            });
+            this.section.hidden = actions.size === 0;
+        }
+    }
     //#region ActionDetailPlus
     class UpgradeItemComponent {
     }
@@ -4000,6 +4249,10 @@
                 else if (Array.isArray(msgObj.endCharacterItems)) {
                     MWI_Calculator.handleEndCharacterItems(obj);
                 }
+                // 重置、放弃、领奖可能只有任务更新；也可能与库存更新在同一个包里。
+                if (msgObj.type === 'quests_updated' || Array.isArray(msgObj.endCharacterQuests)) {
+                    MWI_Calculator_Tasks.refresh();
+                }
             }
             catch {
                 // 忽略解析错误（非JSON消息或其他错误）
@@ -4023,6 +4276,7 @@
             if (game) MWI_Calculator.gameObject = game;
             if (calculator.pendingCharacterID === calculator.getLiveCharacterID()) {
                 calculator.initializeCalculatorUI();
+                MWI_Calculator_Tasks.syncToggle();
                 calculator.tryLoadActiveCharacter();
                 calculator.scheduleRender();
                 return;
